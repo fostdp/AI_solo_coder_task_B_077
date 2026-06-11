@@ -5,8 +5,12 @@ use satellite_constellation_system::{
     collision_predictor::{CollisionAnalysis, CollisionPredictor},
     config::AppConfig,
     constellation_receiver::ConstellationReceiver,
+    constellation_reconfig::ConstellationReconfigService,
+    debris_avoider::DebrisAvoider,
+    eol_planner::EolPlanner,
     models::*,
     orbit_optimizer_service::{AlertManager, OrbitOptimizerService, OptimizerRequest},
+    space_weather_responder::SpaceWeatherResponder,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -90,7 +94,9 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let collision_predictor = CollisionPredictor::new(&config);
+    let solar_storm_service = Arc::new(SpaceWeatherResponder::new(&config));
+
+    let collision_predictor = CollisionPredictor::new(&config, solar_storm_service.get_uncertainty_scale());
     let collision_task = tokio::spawn(async move {
         collision_predictor.run(cp_telemetry_rx, cp_tle_rx, analysis_tx).await;
     });
@@ -140,12 +146,138 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let debris_catalog = Arc::new(DebrisAvoider::new(&config));
+    let debris_catalog_clone = debris_catalog.clone();
+    let debris_task = tokio::spawn(async move {
+        if let Err(e) = debris_catalog_clone.receive_debris().await {
+            tracing::error!("Debris catalog receiver error: {}", e);
+        }
+    });
+
+    let debris_scan_catalog = debris_catalog.clone();
+    let debris_scan_tles = tle_cache.clone();
+    let debris_scan_telemetry = latest_telemetry.clone();
+    let debris_scan_clickhouse = clickhouse.clone();
+    let debris_scan_optimizer_tx = optimizer_request_tx.clone();
+    let debris_scan_interval = config.collision.analysis_interval_seconds * 2;
+    let debris_scan_task = tokio::spawn(async move {
+        debris_scan_catalog.run_periodic_scan(
+            debris_scan_interval,
+            debris_scan_tles,
+            debris_scan_telemetry,
+            debris_scan_clickhouse,
+            debris_scan_optimizer_tx,
+        ).await;
+    });
+
+    let eol_service = Arc::new(EolPlanner::new(&config, solar_storm_service.clone()));
+
+    let eol_reporting_service = eol_service.clone();
+    let eol_reporting_telemetry = latest_telemetry.clone();
+    let eol_reporting_tles = tle_cache.clone();
+    let eol_reporting_clickhouse = clickhouse.clone();
+    let eol_reporting_storm = solar_storm_service.clone();
+    let eol_interval = config.eol.report_interval_hours;
+    let eol_reporting_task = tokio::spawn(async move {
+        eol_reporting_service.run_periodic_reporting(
+            eol_interval,
+            eol_reporting_telemetry,
+            eol_reporting_tles,
+            eol_reporting_clickhouse,
+            eol_reporting_storm,
+        ).await;
+    });
+
+    let reconfig_service = Arc::new(ConstellationReconfigService::new(&config));
+
+    let auto_reconfig_service = reconfig_service.clone();
+    let auto_reconfig_telemetry = latest_telemetry.clone();
+    let auto_reconfig_clickhouse = clickhouse.clone();
+    let auto_reconfig_storm = solar_storm_service.clone();
+    let auto_reconfig_propellant_threshold = config.eol.propellant_threshold_pct;
+    let auto_reconfig_coverage_threshold = config.reconfig.coverage_threshold_pct;
+    let auto_reconfig_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+        let mut last_failed_key = String::new();
+        loop {
+            interval.tick().await;
+            let tel_map = auto_reconfig_telemetry.read().await;
+            let mut depleted_ids: Vec<u16> = Vec::new();
+            for (id, telemetry) in tel_map.iter() {
+                if telemetry.propellant_remaining < auto_reconfig_propellant_threshold {
+                    depleted_ids.push(*id);
+                }
+            }
+            drop(tel_map);
+
+            if depleted_ids.is_empty() {
+                last_failed_key.clear();
+                continue;
+            }
+
+            let current_key = depleted_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+            if current_key == last_failed_key {
+                continue;
+            }
+            last_failed_key = current_key.clone();
+
+            let tel_map = auto_reconfig_telemetry.read().await;
+            let drag_mult = *auto_reconfig_storm.get_drag_multiplier().read().await;
+            let (plan, _adjustments) = if drag_mult > 1.0 {
+                auto_reconfig_service.compute_reconfiguration_with_storm(&tel_map, &depleted_ids, drag_mult)
+            } else {
+                auto_reconfig_service.compute_reconfiguration(&tel_map, &depleted_ids)
+            };
+            drop(tel_map);
+
+            if plan.coverage_after_pct >= auto_reconfig_coverage_threshold {
+                continue;
+            }
+
+            if let Err(e) = auto_reconfig_clickhouse.insert_reconfig_plan(&plan).await {
+                tracing::debug!("Failed to insert auto-reconfig plan: {}", e);
+            } else {
+                tracing::warn!(
+                    "Auto-reconfiguration triggered: {} depleted satellites, coverage {:.1}% -> {:.1}%",
+                    depleted_ids.len(), plan.coverage_before_pct, plan.coverage_after_pct
+                );
+            }
+        }
+    });
+
+    let solar_storm_clone = solar_storm_service.clone();
+    let solar_storm_task = tokio::spawn(async move {
+        if let Err(e) = solar_storm_clone.receive_forecast().await {
+            tracing::error!("Solar storm forecast receiver error: {}", e);
+        }
+    });
+
+    let solar_storm_check = solar_storm_service.clone();
+    let storm_tel_state = latest_telemetry.clone();
+    let storm_check_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+            config.solar_storm.check_interval_seconds,
+        ));
+        loop {
+            interval.tick().await;
+            solar_storm_check.check_storm_expiry().await;
+            solar_storm_check.check_stale_forecast().await;
+            solar_storm_check.check_pre_alert().await;
+            let tel_map = storm_tel_state.read().await;
+            solar_storm_check.update_affected_satellites(&tel_map).await;
+        }
+    });
+
     let state: SharedState = Arc::new(RwLock::new(AppState {
         clickhouse,
         latest_telemetry,
         tle_cache,
         optimizer_request_tx,
         config: config.clone(),
+        debris_catalog,
+        eol_service,
+        reconfig_service,
+        solar_storm_service,
     }));
 
     let app = create_router(state.clone())
@@ -174,6 +306,12 @@ async fn main() -> anyhow::Result<()> {
     optimizer_task.abort();
     alarm_task.abort();
     propellant_task.abort();
+    debris_task.abort();
+    debris_scan_task.abort();
+    eol_reporting_task.abort();
+    solar_storm_task.abort();
+    storm_check_task.abort();
+    auto_reconfig_task.abort();
 
     tracing::info!("System shutdown complete");
     Ok(())

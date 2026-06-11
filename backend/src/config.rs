@@ -10,6 +10,10 @@ pub struct AppConfig {
     pub ground_station: GroundStationConfig,
     pub network: NetworkConfig,
     pub reorder_buffer: ReorderBufferConfig,
+    pub debris: DebrisConfig,
+    pub eol: EolConfig,
+    pub reconfig: ReconfigConfig,
+    pub solar_storm: SolarStormConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +117,61 @@ pub struct NetworkConfig {
 pub struct ReorderBufferConfig {
     pub max_buffer_size: usize,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DebrisConfig {
+    pub udp_port: u16,
+    pub max_debris_objects: usize,
+    pub collision_probability_threshold: f64,
+    pub auto_avoidance_enabled: bool,
+    pub altitude_filter_km: f64,
+    pub inclination_filter_deg: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EolConfig {
+    pub propellant_threshold_pct: f64,
+    pub decay_model_step_days: f64,
+    pub reentry_altitude_km: f64,
+    pub deorbit_target_altitude_km: f64,
+    pub report_interval_hours: u64,
+    pub landing_uncertainty_base_km: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReconfigConfig {
+    pub coverage_grid_resolution_deg: f64,
+    pub min_elevation_deg: f64,
+    pub max_phase_adjustment_deg: f64,
+    pub population_size: usize,
+    pub generations: usize,
+    pub coverage_threshold_pct: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SolarStormConfig {
+    pub forecast_udp_port: u16,
+    pub default_drag_multiplier: f64,
+    pub default_uncertainty_scale: f64,
+    pub kp_threshold_minor: f64,
+    pub kp_threshold_major: f64,
+    pub kp_threshold_severe: f64,
+    pub attitude_safe_mode_kp: f64,
+    pub check_interval_seconds: u64,
+    #[serde(default = "default_pre_alert_hours")]
+    pub pre_alert_hours: f64,
+    #[serde(default = "default_stale_threshold_seconds")]
+    pub stale_threshold_seconds: u64,
+    #[serde(default = "default_conservative_uncertainty_scale")]
+    pub conservative_uncertainty_scale: f64,
+    #[serde(default = "default_conservative_drag_multiplier")]
+    pub conservative_drag_multiplier: f64,
+}
+
+fn default_pre_alert_hours() -> f64 { 6.0 }
+fn default_stale_threshold_seconds() -> u64 { 1800 }
+fn default_conservative_uncertainty_scale() -> f64 { 1.5 }
+fn default_conservative_drag_multiplier() -> f64 { 2.0 }
 
 impl AppConfig {
     pub fn load_from_file(path: &str) -> anyhow::Result<Self> {

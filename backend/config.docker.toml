@@ -83,3 +83,35 @@ clickhouse_database = "satellite_constellation"
 
 [reorder_buffer]
 max_buffer_size = 50
+
+[debris]
+udp_port = 9092
+max_debris_objects = 500
+collision_probability_threshold = 1e-4
+auto_avoidance_enabled = true
+
+[eol]
+propellant_threshold_pct = 15.0
+decay_model_step_days = 1.0
+reentry_altitude_km = 80.0
+deorbit_target_altitude_km = 200.0
+report_interval_hours = 24
+landing_uncertainty_base_km = 500.0
+
+[reconfig]
+coverage_grid_resolution_deg = 10.0
+min_elevation_deg = 10.0
+max_phase_adjustment_deg = 45.0
+population_size = 40
+generations = 25
+coverage_threshold_pct = 95.0
+
+[solar_storm]
+forecast_udp_port = 9093
+default_drag_multiplier = 5.0
+default_uncertainty_scale = 3.0
+kp_threshold_minor = 5.0
+kp_threshold_major = 7.0
+kp_threshold_severe = 9.0
+attitude_safe_mode_kp = 7.0
+check_interval_seconds = 60

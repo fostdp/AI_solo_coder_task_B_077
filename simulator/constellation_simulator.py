@@ -22,11 +22,16 @@ TA_SPACING = math.radians(22.5)
 
 TELEMETRY_INTERVAL = 30.0
 TLE_INTERVAL = 300.0
+DEBRIS_TLE_INTERVAL = 600.0
+SOLAR_STORM_INTERVAL = 900.0
 UDP_HOST = os.environ.get("UDP_HOST", "127.0.0.1")
 TELEMETRY_PORT = int(os.environ.get("TELEMETRY_PORT", "9090"))
 TLE_PORT = int(os.environ.get("TLE_PORT", "9091"))
+DEBRIS_PORT = int(os.environ.get("DEBRIS_PORT", "9092"))
+SOLAR_STORM_PORT = int(os.environ.get("SOLAR_STORM_PORT", "9093"))
 NUM_THREADS = 10
 SATS_PER_THREAD = NUM_SATS // NUM_THREADS
+NUM_DEBRIS = 200
 
 DRAG_RATE = 0.01 / 86400.0
 PROPELLANT_RATE = 0.001
@@ -303,6 +308,133 @@ def build_telemetry(sat):
     )
 
 
+def init_debris(debris_id):
+    alt = random.uniform(300, 1200)
+    sma = RE + alt
+    ecc = random.uniform(0.0, 0.05)
+    inc = random.uniform(0, math.pi)
+    raan = random.uniform(0, 2.0 * math.pi)
+    argp = random.uniform(0, 2.0 * math.pi)
+    nu = random.uniform(0, 2.0 * math.pi)
+    return {
+        "debris_id": debris_id,
+        "norad_id": 80001 + debris_id,
+        "semi_major_axis": sma,
+        "eccentricity": ecc,
+        "inclination": inc,
+        "raan": raan,
+        "arg_perigee": argp,
+        "true_anomaly": nu,
+        "bstar": random.uniform(0.0001, 0.01),
+        "rcs_m2": random.uniform(0.01, 10.0),
+        "mean_anomaly": true_to_mean_anomaly(nu, ecc),
+    }
+
+
+def update_debris(deb, dt):
+    n = mean_motion_rad(deb["semi_major_axis"])
+    deb["true_anomaly"] = (deb["true_anomaly"] + n * dt) % (2.0 * math.pi)
+    deb["semi_major_axis"] -= DRAG_RATE * dt * DRAG_MULTIPLIER * 2.0
+    raan_drift = j2_raan_drift(deb["semi_major_axis"], deb["eccentricity"], deb["inclination"])
+    deb["raan"] = (deb["raan"] + raan_drift * dt) % (2.0 * math.pi)
+    deb["mean_anomaly"] = true_to_mean_anomaly(deb["true_anomaly"], deb["eccentricity"])
+
+
+def build_debris_tle(deb):
+    now = time.time()
+    t = time.gmtime(now)
+    ey = t.tm_year % 100
+    ed = t.tm_yday + (t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec) / 86400.0
+    inc = math.degrees(deb["inclination"])
+    raan = math.degrees(deb["raan"]) % 360.0
+    ecc = deb["eccentricity"]
+    argp = math.degrees(deb["arg_perigee"]) % 360.0
+    ma = math.degrees(deb["mean_anomaly"]) % 360.0
+    mm = mean_motion_revday(deb["semi_major_axis"])
+    ecc_str = "{:07d}".format(int(round(ecc * 1e7)))
+    bs = bstar_to_tle_str(deb["bstar"])
+    intl = "{:02d}{:03d}D".format(ey, t.tm_yday)
+    nid = deb["norad_id"]
+    line1_body = "1 {:05d}U {:8s} {:02d}{:012.8f}  .00000000  00000-0  {:8s} 0  9999".format(
+        nid, intl, ey, ed, bs
+    )
+    line2_body = "2 {:05d} {:8.4f} {:8.4f} {:7s} {:8.4f} {:8.4f} {:11.8f}{:05d}".format(
+        nid, inc, raan, ecc_str, argp, ma, mm, 0
+    )
+    line1 = line1_body[:68] + str(tle_checksum(line1_body[:68]))
+    line2 = line2_body[:68] + str(tle_checksum(line2_body[:68]))
+    return json.dumps({
+        "debris_id": deb["debris_id"],
+        "norad_id": str(deb["norad_id"]),
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "line1": line1,
+        "line2": line2,
+        "epoch_year": float(ey),
+        "epoch_day": ed,
+        "mean_motion": mm,
+        "eccentricity_tle": ecc,
+        "inclination_tle": deb["inclination"],
+        "raan_tle": deb["raan"],
+        "arg_perigee_tle": deb["arg_perigee"],
+        "mean_anomaly_tle": deb["mean_anomaly"],
+        "bstar": deb["bstar"],
+        "radar_cross_section": deb["rcs_m2"],
+        "object_type": "debris",
+    })
+
+
+def generate_solar_storm_forecast():
+    kp = random.choices(
+        [random.uniform(0, 3), random.uniform(3, 5), random.uniform(5, 7), random.uniform(7, 9), random.uniform(9, 9.5)],
+        weights=[0.4, 0.3, 0.15, 0.1, 0.05],
+        k=1
+    )[0]
+    kp = round(kp, 1)
+    f107 = 70.0 + kp * 20.0 + random.uniform(-10, 10)
+    proton_flux = max(0.1, (kp - 3.0) * 10.0 + random.uniform(-5, 5)) if kp > 3 else 0.1
+    electron_flux = max(0.01, (kp - 2.0) * 5.0 + random.uniform(-2, 2)) if kp > 2 else 0.01
+    arrival_seconds = random.randint(300, 3600)
+    duration_hours = random.uniform(1.0, 24.0)
+    arrival_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + arrival_seconds))
+    return json.dumps({
+        "kp_index": kp,
+        "f107_flux": round(f107, 1),
+        "proton_flux": round(proton_flux, 3),
+        "electron_flux": round(electron_flux, 3),
+        "arrival_time": arrival_time,
+        "duration_hours": round(duration_hours, 1),
+    })
+
+
+def debris_worker(debris_list, deb_sock, stop_event):
+    while not stop_event.is_set():
+        cycle_start = time.time()
+        for deb in debris_list:
+            update_debris(deb, DEBRIS_TLE_INTERVAL)
+        for deb in debris_list:
+            msg = build_debris_tle(deb).encode("utf-8")
+            try:
+                deb_sock.sendto(msg, (UDP_HOST, DEBRIS_PORT))
+            except OSError:
+                pass
+        elapsed = time.time() - cycle_start
+        sleep_time = max(0, DEBRIS_TLE_INTERVAL - elapsed)
+        if stop_event.wait(sleep_time):
+            break
+
+
+def solar_storm_worker(ss_sock, stop_event):
+    while not stop_event.is_set():
+        forecast = generate_solar_storm_forecast().encode("utf-8")
+        try:
+            ss_sock.sendto(forecast, (UDP_HOST, SOLAR_STORM_PORT))
+        except OSError:
+            pass
+        sleep_time = SOLAR_STORM_INTERVAL + random.uniform(-60, 60)
+        if stop_event.wait(max(60, sleep_time)):
+            break
+
+
 def worker(satellites, all_satellites, tel_sock, tle_sock, stop_event):
     global START_TIME
     last_tle_time = time.time()
@@ -337,6 +469,7 @@ def worker(satellites, all_satellites, tel_sock, tle_sock, stop_event):
 def main():
     global UDP_HOST, TELEMETRY_PORT, TLE_PORT, NUM_THREADS, SATS_PER_THREAD
     global PERTURBATION_TYPE, COLLISION_TYPE, COLLISION_TIME, NUM_SATS, TELEMETRY_INTERVAL
+    global NUM_DEBRIS, DEBRIS_PORT, SOLAR_STORM_PORT
 
     parser = argparse.ArgumentParser(description="Satellite Constellation Simulator")
     parser.add_argument("--num-sats", type=int, default=80)
@@ -344,6 +477,9 @@ def main():
     parser.add_argument("--host", type=str, default=None)
     parser.add_argument("--telemetry-port", type=int, default=None)
     parser.add_argument("--tle-port", type=int, default=None)
+    parser.add_argument("--debris-port", type=int, default=None)
+    parser.add_argument("--solar-storm-port", type=int, default=None)
+    parser.add_argument("--num-debris", type=int, default=200)
     parser.add_argument("--threads", type=int, default=10)
     parser.add_argument("--perturbation", type=str, default=None, choices=["solar_storm", "drag_increase"])
     parser.add_argument("--collision", type=str, default=None, choices=["head_on", "crossing"])
@@ -358,6 +494,11 @@ def main():
         TELEMETRY_PORT = args.telemetry_port
     if args.tle_port:
         TLE_PORT = args.tle_port
+    if args.debris_port:
+        DEBRIS_PORT = args.debris_port
+    if args.solar_storm_port:
+        SOLAR_STORM_PORT = args.solar_storm_port
+    NUM_DEBRIS = args.num_debris
     NUM_THREADS = args.threads
     SATS_PER_THREAD = NUM_SATS // NUM_THREADS
     PERTURBATION_TYPE = args.perturbation
@@ -367,6 +508,8 @@ def main():
     satellites = [init_satellite(i + 1) for i in range(NUM_SATS)]
     tel_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     tle_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    deb_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ss_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     stop_event = threading.Event()
 
     global START_TIME
@@ -384,14 +527,32 @@ def main():
         )
         threads.append(th)
         th.start()
+
+    debris_list = [init_debris(i + 1) for i in range(NUM_DEBRIS)]
+    deb_thread = threading.Thread(
+        target=debris_worker,
+        args=(debris_list, deb_sock, stop_event),
+        daemon=True,
+    )
+    threads.append(deb_thread)
+    deb_thread.start()
+
+    ss_thread = threading.Thread(
+        target=solar_storm_worker,
+        args=(ss_sock, stop_event),
+        daemon=True,
+    )
+    threads.append(ss_thread)
+    ss_thread.start()
+
     print(
-        "Constellation simulator started: {} satellites, {} threads, interval={}s".format(
-            NUM_SATS, NUM_THREADS, TELEMETRY_INTERVAL
+        "Constellation simulator started: {} satellites, {} debris, {} threads, interval={}s".format(
+            NUM_SATS, NUM_DEBRIS, NUM_THREADS, TELEMETRY_INTERVAL
         )
     )
     print(
-        "Telemetry -> {}:{} | TLE -> {}:{}".format(
-            UDP_HOST, TELEMETRY_PORT, UDP_HOST, TLE_PORT
+        "Telemetry -> {}:{} | TLE -> {}:{} | Debris -> {}:{} | Storm -> {}:{}".format(
+            UDP_HOST, TELEMETRY_PORT, UDP_HOST, TLE_PORT, UDP_HOST, DEBRIS_PORT, UDP_HOST, SOLAR_STORM_PORT
         )
     )
     if PERTURBATION_TYPE:
@@ -409,6 +570,8 @@ def main():
     finally:
         tel_sock.close()
         tle_sock.close()
+        deb_sock.close()
+        ss_sock.close()
         print("Simulator stopped.")
 
 

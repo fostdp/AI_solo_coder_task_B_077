@@ -5,15 +5,19 @@ window.Sat3DViewer = (function() {
 
   var scene, camera, renderer, controls, raycaster, mouse;
   var earthGroup, atmosphereMesh, satelliteGroup, orbitGroup, encounterGroup;
+  var debrisGroup, debrisOrbitGroup, stormOverlayGroup;
   var satBodyInstanced, leftPanelInstanced, rightPanelInstanced, dummyLeft, dummyRight;
+  var debrisMeshInstanced;
   var satelliteIndexMap = {};
   var satelliteDataMap = {};
   var encounterMarkers = [];
   var encounterLines = [];
+  var debrisData = [];
   var clock = new THREE.Clock();
   var ws = null;
   var wsReconnectTimer = null;
   var onSatelliteClickCallback = null;
+  var stormActive = false;
 
   function scaleKm(km) { return km / RE_EARTH; }
 
@@ -154,6 +158,12 @@ window.Sat3DViewer = (function() {
     scene.add(satelliteGroup);
     encounterGroup = new THREE.Group();
     scene.add(encounterGroup);
+    debrisGroup = new THREE.Group();
+    scene.add(debrisGroup);
+    debrisOrbitGroup = new THREE.Group();
+    scene.add(debrisOrbitGroup);
+    stormOverlayGroup = new THREE.Group();
+    scene.add(stormOverlayGroup);
 
     var MAX_SATELLITES = 80;
     var satBodyGeo = new THREE.BoxGeometry(0.015, 0.01, 0.01);
@@ -176,6 +186,14 @@ window.Sat3DViewer = (function() {
 
     dummyLeft = new THREE.Object3D();
     dummyRight = new THREE.Object3D();
+
+    var MAX_DEBRIS = 500;
+    var debrisGeo = new THREE.SphereGeometry(0.006, 8, 6);
+    var debrisMat = new THREE.MeshBasicMaterial({ color: 0xffcc00, transparent: true, opacity: 0.7 });
+    debrisMeshInstanced = new THREE.InstancedMesh(debrisGeo, debrisMat, MAX_DEBRIS);
+    debrisMeshInstanced.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    debrisMeshInstanced.count = 0;
+    debrisGroup.add(debrisMeshInstanced);
   }
 
   function updateSatellites(satellites) {
@@ -466,7 +484,149 @@ window.Sat3DViewer = (function() {
       if (satBodyInstanced.instanceColor) satBodyInstanced.instanceColor.needsUpdate = true;
     }
 
+    if (stormActive && debrisMeshInstanced.count > 0) {
+      var debrisColor = new THREE.Color(0xffcc00);
+      debrisColor.multiplyScalar(0.6 + 0.4 * Math.sin(elapsed * 2));
+      for (var di = 0; di < debrisMeshInstanced.count; di++) {
+        debrisMeshInstanced.setColorAt(di, debrisColor);
+      }
+      if (debrisMeshInstanced.instanceColor) debrisMeshInstanced.instanceColor.needsUpdate = true;
+    }
+
     renderer.render(scene, camera);
+  }
+
+  function loadDebris() {
+    fetch(API_BASE + '/api/debris/positions')
+      .then(function(r) { return r.json(); })
+      .then(function(positions) {
+        debrisData = positions || [];
+        updateDebrisMeshes(positions);
+        loadDebrisOrbitPaths();
+      })
+      .catch(function() {});
+  }
+
+  function updateDebrisMeshes(positions) {
+    if (!positions || !Array.isArray(positions)) return;
+    var count = Math.min(positions.length, 500);
+    debrisMeshInstanced.count = count;
+    var dummy = new THREE.Object3D();
+    var color = new THREE.Color(0xffcc00);
+
+    for (var i = 0; i < count; i++) {
+      var d = positions[i];
+      dummy.position.set(scaleKm(d.position_x), scaleKm(d.position_y), scaleKm(d.position_z));
+      dummy.updateMatrix();
+      debrisMeshInstanced.setMatrixAt(i, dummy.matrix);
+      debrisMeshInstanced.setColorAt(i, color);
+    }
+
+    debrisMeshInstanced.instanceMatrix.needsUpdate = true;
+    if (debrisMeshInstanced.instanceColor) debrisMeshInstanced.instanceColor.needsUpdate = true;
+  }
+
+  function loadDebrisOrbitPaths() {
+    while (debrisOrbitGroup.children.length > 0) {
+      debrisOrbitGroup.remove(debrisOrbitGroup.children[0]);
+    }
+    if (!debrisData || debrisData.length === 0) return;
+
+    var maxOrbits = Math.min(debrisData.length, 50);
+    for (var i = 0; i < maxOrbits; i++) {
+      (function(debrisId) {
+        fetch(API_BASE + '/api/debris/' + debrisId + '/orbit-path')
+          .then(function(r) { return r.json(); })
+          .then(function(path) {
+            if (!Array.isArray(path) || path.length === 0) return;
+            var step = Math.max(1, Math.floor(path.length / 20));
+            var pts = [];
+            for (var j = 0; j < path.length; j += step) {
+              pts.push(new THREE.Vector3(scaleKm(path[j].x), scaleKm(path[j].y), scaleKm(path[j].z)));
+            }
+            var geo = new THREE.BufferGeometry().setFromPoints(pts);
+            var mat = new THREE.LineBasicMaterial({
+              color: 0xffcc00,
+              transparent: true,
+              opacity: 0.12
+            });
+            debrisOrbitGroup.add(new THREE.Line(geo, mat));
+          })
+          .catch(function() {});
+      })(debrisData[i].debris_id);
+    }
+  }
+
+  function updateStormOverlay(stormStatus) {
+    while (stormOverlayGroup.children.length > 0) {
+      stormOverlayGroup.remove(stormOverlayGroup.children[0]);
+    }
+
+    stormActive = !!(stormStatus && stormStatus.active_storm);
+
+    if (!stormActive) {
+      if (atmosphereMesh) {
+        atmosphereMesh.material.color.setHex(0x4488ff);
+        atmosphereMesh.material.opacity = 0.08;
+      }
+      return;
+    }
+
+    if (atmosphereMesh) {
+      atmosphereMesh.material.color.setHex(0xff4400);
+      atmosphereMesh.material.opacity = 0.2;
+    }
+
+    var storm = stormStatus.active_storm;
+    var kp = storm ? storm.kp_index : 5.0;
+    var ringCount = Math.min(Math.floor(kp), 5);
+
+    for (var i = 0; i < ringCount; i++) {
+      var ringRadius = 1.1 + i * 0.06;
+      var ringGeo = new THREE.RingGeometry(ringRadius - 0.01, ringRadius + 0.01, 64);
+      var ringMat = new THREE.MeshBasicMaterial({
+        color: kp > 7 ? 0xff2200 : kp > 5 ? 0xff8800 : 0xffcc00,
+        transparent: true,
+        opacity: 0.15 / (i + 1),
+        side: THREE.DoubleSide
+      });
+      var ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.rotation.x = Math.PI / 2;
+      stormOverlayGroup.add(ring);
+    }
+
+    if (stormStatus.uncertainty_scale && stormStatus.uncertainty_scale > 1.0) {
+      var uncScale = Math.min(stormStatus.uncertainty_scale, 5.0);
+      var uncRadius = 1.05 + uncScale * 0.03;
+      var uncGeo = new THREE.SphereGeometry(uncRadius, 32, 24);
+      var uncMat = new THREE.MeshBasicMaterial({
+        color: 0xff6600,
+        transparent: true,
+        opacity: 0.04 * uncScale,
+        side: THREE.BackSide
+      });
+      stormOverlayGroup.add(new THREE.Mesh(uncGeo, uncMat));
+    }
+
+    if (stormStatus.affected_satellites && stormStatus.affected_satellites.length > 0) {
+      var color = new THREE.Color(kp > 7 ? 0xff2200 : 0xff8800);
+      stormStatus.affected_satellites.forEach(function(satId) {
+        var idx = satelliteIndexMap[satId];
+        if (idx !== undefined && idx < satBodyInstanced.count) {
+          satBodyInstanced.setColorAt(idx, color);
+        }
+      });
+      if (satBodyInstanced.instanceColor) satBodyInstanced.instanceColor.needsUpdate = true;
+    }
+  }
+
+  function loadStormStatus() {
+    fetch(API_BASE + '/api/solar-storm/status')
+      .then(function(r) { return r.json(); })
+      .then(function(status) {
+        updateStormOverlay(status);
+      })
+      .catch(function() {});
   }
 
   function loadAllData() {
@@ -489,6 +649,9 @@ window.Sat3DViewer = (function() {
       .catch(function(err) {
         console.error('Failed to load satellite data:', err);
       });
+
+    loadDebris();
+    loadStormStatus();
   }
 
   function startAutoRefresh() {
@@ -500,6 +663,11 @@ window.Sat3DViewer = (function() {
         })
         .catch(function() {});
     }, 30000);
+
+    setInterval(function() {
+      loadDebris();
+      loadStormStatus();
+    }, 60000);
   }
 
   function init() {

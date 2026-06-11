@@ -105,6 +105,18 @@ window.SatDetailView = (function() {
     content.appendChild(telemDiv);
     loadTelemetryTable(satId);
 
+    var eolDiv = document.createElement('div');
+    eolDiv.className = 'detail-section';
+    eolDiv.innerHTML = '<h4>寿命末期处置</h4><div id="eol-container">加载中...</div>';
+    content.appendChild(eolDiv);
+    loadEolReport(satId);
+
+    var reconfigDiv = document.createElement('div');
+    reconfigDiv.className = 'detail-section';
+    reconfigDiv.innerHTML = '<h4>星座重构</h4><div id="reconfig-container"></div>';
+    content.appendChild(reconfigDiv);
+    loadReconfigUI(satId, sat);
+
     document.getElementById('detail-panel').classList.add('open');
   }
 
@@ -283,9 +295,19 @@ window.SatDetailView = (function() {
 
       var tcaStr = alert.tca ? new Date(alert.tca).toLocaleString() : '--';
 
+      var debrisBadge = '';
+      if (window.DebrisAvoider) {
+        debrisBadge = window.DebrisAvoider.renderDebrisAlertBadge(alert);
+      } else {
+        debrisBadge = alert.satellite_name_2 && alert.satellite_name_2.indexOf('DEBRIS-') === 0
+          ? '<span class="alert-badge debris-badge">\u26A0 DEBRIS</span>'
+          : '';
+      }
+
       card.innerHTML =
         '<div class="alert-pair">' +
           alert.satellite_name_1 + ' \u2194 ' + alert.satellite_name_2 +
+          debrisBadge +
           '<span class="alert-badge ' + badgeClass + '">' + badgeText + '</span>' +
         '</div>' +
         '<div class="alert-detail">' +
@@ -337,10 +359,353 @@ window.SatDetailView = (function() {
         document.getElementById('stat-alerts').textContent = data.active_alerts;
         document.getElementById('stat-propellant').textContent = data.avg_propellant.toFixed(1) + '%';
         document.getElementById('stat-coverage').textContent = data.coverage_status;
+        var debrisEl = document.getElementById('stat-debris');
+        if (debrisEl) debrisEl.textContent = (data.debris_count || 0);
+        if (data.active_storm) {
+          var statStorm = document.getElementById('stat-storm');
+          if (statStorm) {
+            statStorm.textContent = '风暴活跃';
+            statStorm.style.color = '#ff8800';
+          }
+        }
       })
       .catch(function(err) {
         console.error('Failed to load overview:', err);
       });
+  }
+
+  function loadEolReport(satId) {
+    if (window.EolPlanner) {
+      window.EolPlanner.getEolReport(satId)
+        .then(function(report) {
+          renderEolReport(report);
+        })
+        .catch(function() {
+          var c = document.getElementById('eol-container');
+          if (c) c.innerHTML = '<div style="color:#6888b8;font-size:11px;padding:4px">\u62A5\u544A\u52A0\u8F7D\u5931\u8D25</div>';
+        });
+      return;
+    }
+    fetch(API_BASE + '/api/satellites/' + satId + '/eol-report')
+      .then(function(r) { return r.json(); })
+      .then(function(report) {
+        renderEolReport(report);
+      })
+      .catch(function() {
+        var c = document.getElementById('eol-container');
+        if (c) c.innerHTML = '<div style="color:#6888b8;font-size:11px;padding:4px">\u62A5\u544A\u52A0\u8F7D\u5931\u8D25</div>';
+      });
+  }
+
+  function renderEolReport(report) {
+    var c = document.getElementById('eol-container');
+    if (!c) return;
+
+    if (window.EolPlanner) {
+      window.EolPlanner.renderEolReport(c, report);
+    } else {
+      var statusColor = {
+        'nominal': '#4ecdc4',
+        'monitoring': '#ffd700',
+        'controlled_deorbit_required': '#ff8800',
+        'uncontrolled_reentry_risk': '#ff4444',
+        'unknown': '#6888b8'
+      }[report.disposal_status] || '#6888b8';
+
+      var reentryDate = report.predicted_reentry_date ? new Date(report.predicted_reentry_date).toLocaleDateString() : '--';
+      var html = '<div class="eol-section">' +
+        '<h5>处置状态: <span style="color:' + statusColor + '">' + report.disposal_status + '</span></h5>' +
+        '<table>' +
+          '<tr><td>距再入天数</td><td>' + (report.days_to_reentry < 99999 ? report.days_to_reentry.toFixed(0) + ' 天' : '> 100年') + '</td></tr>' +
+          '<tr><td>预测再入日期</td><td>' + reentryDate + '</td></tr>' +
+          '<tr><td>轨道衰减率</td><td>' + report.orbit_decay_rate_km_day.toFixed(4) + ' km/天</td></tr>' +
+          '<tr><td>落区纬度</td><td>' + report.predicted_landing_latitude.toFixed(2) + '\u00B0</td></tr>' +
+          '<tr><td>落区经度</td><td>' + report.predicted_landing_longitude.toFixed(2) + '\u00B0</td></tr>' +
+          '<tr><td>落区不确定性</td><td>' + report.landing_uncertainty_km.toFixed(0) + ' km</td></tr>' +
+          '<tr><td>离轨ΔV</td><td>' + report.deorbit_dv_required.toFixed(2) + ' m/s</td></tr>' +
+          '<tr><td>离轨燃料</td><td>' + report.deorbit_fuel_required.toFixed(2) + ' kg</td></tr>' +
+          '<tr><td>离轨可行</td><td style="color:' + (report.deorbit_feasible ? '#4ecdc4' : '#ff4444') + '">' + (report.deorbit_feasible ? '是' : '否') + '</td></tr>' +
+        '</table>' +
+      '</div>';
+
+      c.innerHTML = html;
+    }
+
+    var btnContainer = document.createElement('div');
+    btnContainer.style.cssText = 'margin-top:8px;display:flex;gap:6px;flex-wrap:wrap';
+    var gtBtn = document.createElement('button');
+    gtBtn.className = 'reconfig-btn';
+    gtBtn.textContent = 'Load Ground Track';
+    gtBtn.addEventListener('click', function() { loadGroundTrack(report.satellite_id); });
+    var stormBtn = document.createElement('button');
+    stormBtn.className = 'reconfig-btn';
+    stormBtn.textContent = 'Storm-Adjusted EOL';
+    stormBtn.addEventListener('click', function() { loadStormEolReport(report.satellite_id); });
+    btnContainer.appendChild(gtBtn);
+    btnContainer.appendChild(stormBtn);
+    c.appendChild(btnContainer);
+
+    var gtDiv = document.createElement('div');
+    gtDiv.id = 'ground-track-container-' + report.satellite_id;
+    c.appendChild(gtDiv);
+
+    var stormDiv = document.createElement('div');
+    stormDiv.id = 'storm-eol-container-' + report.satellite_id;
+    c.appendChild(stormDiv);
+
+    loadDeorbitPlan(report.satellite_id);
+  }
+
+  function loadGroundTrack(satId) {
+    var c = document.getElementById('ground-track-container-' + satId);
+    if (!c) return;
+    c.innerHTML = '<div style="color:#6888b8;font-size:11px;padding:4px">加载地面轨迹数据...</div>';
+
+    fetch(API_BASE + '/api/satellites/' + satId + '/ground-track')
+      .then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function(data) {
+        if (!data || !Array.isArray(data) || data.length === 0) {
+          c.innerHTML = '<div style="color:#6888b8;font-size:11px;padding:4px">暂无地面轨迹数据</div>';
+          return;
+        }
+        var html = '<h5 style="font-size:10px;color:#6888b8;margin:6px 0 4px">地面轨迹</h5>' +
+          '<table class="telemetry-table">' +
+          '<thead><tr><th>时间偏移(天)</th><th>纬度(\u00B0)</th><th>经度(\u00B0)</th><th>高度(km)</th></tr></thead><tbody>';
+        data.forEach(function(p) {
+          html += '<tr>' +
+            '<td>' + (p.time_offset_days != null ? p.time_offset_days.toFixed(2) : '--') + '</td>' +
+            '<td>' + (p.latitude != null ? p.latitude.toFixed(4) : '--') + '</td>' +
+            '<td>' + (p.longitude != null ? p.longitude.toFixed(4) : '--') + '</td>' +
+            '<td>' + (p.altitude_km != null ? p.altitude_km.toFixed(2) : '--') + '</td>' +
+          '</tr>';
+        });
+        html += '</tbody></table>';
+        c.innerHTML = html;
+      })
+      .catch(function(err) {
+        c.innerHTML = '<div style="color:#ff4444;font-size:11px;padding:4px">地面轨迹加载失败: ' + err.message + '</div>';
+      });
+  }
+
+  function loadStormEolReport(satId) {
+    var c = document.getElementById('storm-eol-container-' + satId);
+    if (!c) return;
+    c.innerHTML = '<div style="color:#6888b8;font-size:11px;padding:4px">加载风暴调整EOL报告...</div>';
+
+    fetch(API_BASE + '/api/satellites/' + satId + '/eol-report-storm')
+      .then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function(report) {
+        var reentryDate = report.predicted_reentry_date ? new Date(report.predicted_reentry_date).toLocaleDateString() : '--';
+        var html = '<h5 style="font-size:10px;color:#ff8800;margin:6px 0 4px">风暴调整 EOL 报告</h5>' +
+          '<table class="detail-table">' +
+            '<tr><td>处置状态</td><td style="color:#ff8800">' + (report.disposal_status || '--') + '</td></tr>' +
+            '<tr><td>距再入天数</td><td>' + (report.days_to_reentry < 99999 ? report.days_to_reentry.toFixed(0) + ' 天' : '> 100年') + '</td></tr>' +
+            '<tr><td>预测再入日期</td><td>' + reentryDate + '</td></tr>' +
+            '<tr><td>轨道衰减率</td><td>' + (report.orbit_decay_rate_km_day != null ? report.orbit_decay_rate_km_day.toFixed(4) + ' km/天' : '--') + '</td></tr>' +
+            '<tr><td>离轨ΔV</td><td>' + (report.deorbit_dv_required != null ? report.deorbit_dv_required.toFixed(2) + ' m/s' : '--') + '</td></tr>' +
+            '<tr><td>离轨燃料</td><td>' + (report.deorbit_fuel_required != null ? report.deorbit_fuel_required.toFixed(2) + ' kg' : '--') + '</td></tr>' +
+            '<tr><td>离轨可行</td><td style="color:' + (report.deorbit_feasible ? '#4ecdc4' : '#ff4444') + '">' + (report.deorbit_feasible ? '是' : '否') + '</td></tr>' +
+          '</table>';
+        c.innerHTML = html;
+      })
+      .catch(function(err) {
+        c.innerHTML = '<div style="color:#ff4444;font-size:11px;padding:4px">风暴EOL报告加载失败: ' + err.message + '</div>';
+      });
+  }
+
+  function loadDeorbitPlan(satId) {
+    fetch(API_BASE + '/api/satellites/' + satId + '/deorbit-plan')
+      .then(function(r) { return r.json(); })
+      .then(function(plan) {
+        if (plan.steps && plan.steps.length > 0) {
+          renderDeorbitSteps(plan);
+        }
+      })
+      .catch(function() {});
+  }
+
+  function renderDeorbitSteps(plan) {
+    var c = document.getElementById('eol-container');
+    if (!c) return;
+
+    var html = '<div class="deorbit-steps"><h5 style="font-size:10px;color:#6888b8;margin:6px 0 4px">离轨机动序列</h5>';
+    plan.steps.forEach(function(step) {
+      html += '<div class="deorbit-step">' +
+        '<span class="step-num">Step ' + step.step_number + '</span> ' +
+        step.description +
+        (step.delta_v_m_s > 0 ? ' | ΔV=' + step.delta_v_m_s.toFixed(2) + ' m/s' : '') +
+        (step.fuel_cost_kg > 0 ? ' | Fuel=' + step.fuel_cost_kg.toFixed(2) + ' kg' : '') +
+        (step.wait_days > 0 ? ' | Wait=' + step.wait_days.toFixed(0) + 'd' : '') +
+      '</div>';
+    });
+    html += '</div>';
+    c.innerHTML += html;
+  }
+
+  function loadReconfigUI(satId, sat) {
+    var c = document.getElementById('reconfig-container');
+    if (!c) return;
+
+    if (window.ConstellationReconfig) {
+      window.ConstellationReconfig.renderReconfigUI(c, satId);
+    } else {
+      c.innerHTML = '<div style="font-size:11px;color:#8899bb;margin-bottom:6px">标记此卫星为失效并计算星座重构方案</div>' +
+        '<button class="reconfig-btn" id="reconfig-btn-' + satId + '" onclick="window.SatDetailView.computeReconfig(' + satId + ')">计算重构方案</button>' +
+        '<div id="reconfig-result-' + satId + '"></div>';
+    }
+  }
+
+  function computeReconfig(satId) {
+    if (window.ConstellationReconfig) {
+      window.ConstellationReconfig.triggerCompute(satId);
+      return;
+    }
+
+    var btn = document.getElementById('reconfig-btn-' + satId);
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '计算中...';
+    }
+
+    fetch(API_BASE + '/api/constellation/reconfig', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ failed_satellite_ids: [satId] })
+    })
+      .then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function(plan) {
+        renderReconfigResult(satId, plan);
+        showToast('星座重构方案计算完成', 'success');
+      })
+      .catch(function(err) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '计算重构方案';
+        }
+        showToast('重构计算失败: ' + err.message, 'error');
+      });
+  }
+
+  function renderReconfigResult(satId, plan) {
+    if (window.ConstellationReconfig) {
+      window.ConstellationReconfig.renderReconfigResult(satId, plan);
+      return;
+    }
+
+    var c = document.getElementById('reconfig-result-' + satId);
+    if (!c) return;
+
+    var html = '<div class="eol-section" style="margin-top:8px">' +
+      '<h5>重构结果</h5>' +
+      '<table>' +
+        '<tr><td>覆盖恢复</td><td>' + plan.coverage_before_pct.toFixed(1) + '% → ' + plan.coverage_after_pct.toFixed(1) + '%</td></tr>' +
+        '<tr><td>相位调整数</td><td>' + plan.adjustments.length + '</td></tr>' +
+        '<tr><td>总ΔV</td><td>' + plan.total_dv_m_s.toFixed(2) + ' m/s</td></tr>' +
+        '<tr><td>总燃料</td><td>' + plan.total_fuel_kg.toFixed(2) + ' kg</td></tr>' +
+        '<tr><td>执行时间</td><td>' + plan.execution_time_hours.toFixed(1) + ' h</td></tr>' +
+      '</table>';
+
+    if (plan.adjustments && plan.adjustments.length > 0) {
+      html += '<div class="deorbit-steps"><h5 style="font-size:10px;color:#6888b8;margin:6px 0 4px">相位调整</h5>';
+      plan.adjustments.forEach(function(adj) {
+        html += '<div class="deorbit-step">' +
+          '<span class="step-num">' + adj.satellite_name + '</span> ' +
+          'ΔPhase=' + adj.delta_phase_deg.toFixed(2) + '\u00B0 ' +
+          'ΔV=' + adj.delta_v_m_s.toFixed(2) + ' m/s ' +
+          'Fuel=' + adj.fuel_cost_kg.toFixed(3) + ' kg' +
+        '</div>';
+      });
+      html += '</div>';
+    }
+
+    html += '</div>';
+    c.innerHTML = html;
+  }
+
+  function updateStormBanner(stormStatus) {
+    if (window.SpaceWeatherResponder) {
+      window.SpaceWeatherResponder.updateStormBanner(stormStatus);
+      return;
+    }
+
+    var banner = document.getElementById('storm-banner');
+    var statStorm = document.getElementById('stat-storm');
+
+    if (!stormStatus || !stormStatus.active_storm) {
+      if (banner) banner.classList.remove('active');
+      if (statStorm) {
+        statStorm.textContent = '正常';
+        statStorm.style.color = '#4ecdc4';
+      }
+      return;
+    }
+
+    var storm = stormStatus.active_storm;
+    if (banner) {
+      banner.classList.add('active');
+      var classBadge = document.getElementById('storm-class-badge');
+      if (classBadge) {
+        classBadge.textContent = storm.storm_class + '级';
+        classBadge.className = 'storm-class ' + storm.storm_class;
+      }
+      var kpEl = document.getElementById('storm-kp');
+      if (kpEl) kpEl.textContent = storm.kp_index.toFixed(1);
+      var countEl = document.getElementById('storm-affected-count');
+      if (countEl) countEl.textContent = (stormStatus.affected_satellites || []).length;
+      var dragEl = document.getElementById('storm-drag');
+      if (dragEl) dragEl.textContent = storm.drag_multiplier.toFixed(1);
+    }
+
+    if (statStorm) {
+      var color = storm.kp_index >= 9 ? '#ff2200' : storm.kp_index >= 7 ? '#ff8800' : '#ffd700';
+      statStorm.textContent = storm.storm_class + '级 Kp=' + storm.kp_index.toFixed(1);
+      statStorm.style.color = color;
+    }
+
+    if (stormStatus.uncertainty_scale != null && banner) {
+      var uncEl = document.getElementById('storm-uncertainty');
+      if (uncEl) {
+        uncEl.textContent = stormStatus.uncertainty_scale.toFixed(2);
+      } else {
+        var uncSpan = document.createElement('span');
+        uncSpan.id = 'storm-uncertainty';
+        uncSpan.style.cssText = 'margin-left:10px;font-size:11px;color:#ffcc00';
+        uncSpan.textContent = '不确定性倍率: ' + stormStatus.uncertainty_scale.toFixed(2);
+        banner.appendChild(uncSpan);
+      }
+    }
+
+    fetch(API_BASE + '/api/solar-storm/attitude-commands')
+      .then(function(r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function(data) {
+        if (!data || !Array.isArray(data) || data.length === 0) return;
+        if (!banner) return;
+        var cmdDiv = document.getElementById('storm-attitude-commands');
+        if (!cmdDiv) {
+          cmdDiv = document.createElement('div');
+          cmdDiv.id = 'storm-attitude-commands';
+          cmdDiv.style.cssText = 'margin-top:6px;padding:4px 8px;background:rgba(255,136,0,0.15);border-radius:4px;font-size:11px';
+          banner.appendChild(cmdDiv);
+        }
+        var html = '<span style="color:#ff8800">姿态指令:</span> ';
+        data.forEach(function(cmd, i) {
+          html += 'SAT-' + String(cmd.satellite_id).padStart(3, '0') + ': ' + cmd.command + ' (' + cmd.reason + ')' + (i < data.length - 1 ? ' | ' : '');
+        });
+        cmdDiv.innerHTML = html;
+      })
+      .catch(function() {});
   }
 
   return {
@@ -349,11 +714,27 @@ window.SatDetailView = (function() {
     closeDetailPanel: closeDetailPanel,
     loadAlerts: loadAlerts,
     loadOverview: loadOverview,
+    computeReconfig: computeReconfig,
+    updateStormBanner: updateStormBanner,
+    showToast: showToast,
     startAutoRefresh: function() {
       setInterval(function() {
         loadOverview();
         loadAlerts();
       }, 30000);
+
+      if (window.SpaceWeatherResponder) {
+        window.SpaceWeatherResponder.startAutoRefresh(60000);
+      } else {
+        setInterval(function() {
+          fetch(API_BASE + '/api/solar-storm/status')
+            .then(function(r) { return r.json(); })
+            .then(function(status) {
+              updateStormBanner(status);
+            })
+            .catch(function() {});
+        }, 60000);
+      }
     }
   };
 })();

@@ -37,6 +37,7 @@ canvas{display:block}
 .alert-card .alert-badge{display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:700;margin-left:4px}
 .alert-badge.level-1{background:rgba(255,215,0,0.2);color:#ffd700}
 .alert-badge.level-2{background:rgba(255,68,68,0.2);color:#ff4444}
+.alert-badge.debris-badge{background:rgba(255,204,0,0.2);color:#ffcc00}
 .alert-card .btn-avoidance{margin-top:8px;padding:5px 12px;background:rgba(255,68,68,0.15);border:1px solid rgba(255,68,68,0.4);color:#ff6b6b;border-radius:4px;font-size:11px;cursor:pointer;transition:all 0.2s;width:100%;text-align:center}
 .alert-card .btn-avoidance:hover{background:rgba(255,68,68,0.3);border-color:rgba(255,68,68,0.7)}
 .alert-card .btn-avoidance:disabled{opacity:0.4;cursor:not-allowed}
@@ -80,6 +81,23 @@ canvas{display:block}
 .ws-status{position:fixed;bottom:12px;left:12px;z-index:10;font-size:10px;padding:4px 10px;border-radius:12px;background:rgba(10,10,46,0.8);border:1px solid rgba(100,140,255,0.15)}
 .ws-status.connected{color:#4ecdc4;border-color:rgba(78,205,196,0.3)}
 .ws-status.disconnected{color:#ff6b6b;border-color:rgba(255,107,107,0.3)}
+#storm-banner{position:fixed;top:56px;left:0;right:320px;height:36px;background:rgba(255,68,0,0.15);border-bottom:1px solid rgba(255,68,0,0.3);z-index:9;display:none;align-items:center;justify-content:center;gap:12px;font-size:12px;color:#ff8800;backdrop-filter:blur(8px)}
+#storm-banner.active{display:flex}
+#storm-banner .storm-class{font-weight:700;font-size:13px;padding:2px 8px;border-radius:3px}
+#storm-banner .storm-class.C{background:rgba(255,204,0,0.2);color:#ffcc00}
+#storm-banner .storm-class.M{background:rgba(255,136,0,0.2);color:#ff8800}
+#storm-banner .storm-class.X{background:rgba(255,34,0,0.2);color:#ff2200}
+.eol-section{margin-top:8px;padding:8px;background:rgba(78,205,196,0.05);border:1px solid rgba(78,205,196,0.15);border-radius:6px}
+.eol-section h5{font-size:11px;color:#4ecdc4;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px}
+.eol-section table{width:100%;border-collapse:collapse}
+.eol-section td{padding:2px 0;font-size:11px}
+.eol-section td:first-child{color:#6888b8;width:50%}
+.eol-section td:last-child{color:#e0ecff;font-weight:500}
+.deorbit-steps{margin-top:6px}
+.deorbit-step{padding:4px 8px;margin:3px 0;background:rgba(100,140,255,0.06);border-left:2px solid rgba(78,205,196,0.3);font-size:10px;color:#a0b4d8}
+.deorbit-step .step-num{color:#4ecdc4;font-weight:600}
+.reconfig-btn{margin-top:8px;padding:5px 12px;background:rgba(78,205,196,0.15);border:1px solid rgba(78,205,196,0.4);color:#4ecdc4;border-radius:4px;font-size:11px;cursor:pointer;transition:all 0.2s;width:100%;text-align:center}
+.reconfig-btn:hover{background:rgba(78,205,196,0.3);border-color:rgba(78,205,196,0.7)}
 </style>
 </head>
 <body>
@@ -112,6 +130,16 @@ canvas{display:block}
     <span class="label">覆盖状态</span>
     <span class="value" id="stat-coverage">--</span>
   </div>
+  <div class="stat-divider"></div>
+  <div class="stat">
+    <span class="label">碎片目标</span>
+    <span class="value" id="stat-debris" style="color:#ffcc00">--</span>
+  </div>
+  <div class="stat-divider"></div>
+  <div class="stat">
+    <span class="label">太阳风暴</span>
+    <span class="value" id="stat-storm" style="color:#4ecdc4">正常</span>
+  </div>
 </div>
 
 <div id="alert-panel">
@@ -132,11 +160,24 @@ canvas{display:block}
 </div>
 
 <div class="ws-status disconnected" id="ws-status">WS: 未连接</div>
+<div id="storm-banner">
+  <span>&#x26A0; 太阳风暴预警</span>
+  <span class="storm-class" id="storm-class-badge">--</span>
+  <span>Kp=<span id="storm-kp">--</span></span>
+  <span>影响卫星: <span id="storm-affected-count">0</span></span>
+  <span>阻力倍增: x<span id="storm-drag">1.0</span></span>
+  <span>不确定性倍率: x<span id="storm-uncertainty">1.0</span></span>
+  <span id="storm-attitude-info"></span>
+</div>
 <div id="toast-container"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
 <script src="orbit_3d_viewer.js"></script>
+<script src="debris_avoider.js"></script>
+<script src="eol_planner.js"></script>
+<script src="constellation_reconfig.js"></script>
+<script src="space_weather_responder.js"></script>
 <script src="sat_detail.js"></script>
 <script>
 (function() {

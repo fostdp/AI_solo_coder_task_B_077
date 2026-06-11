@@ -262,3 +262,116 @@ CREATE TABLE IF NOT EXISTS propellant_hourly
 )
 ENGINE = AggregatingMergeTree()
 ORDER BY (satellite_id, hour);
+
+-- ============================================================
+-- 6. 空间碎片目录表 - 存储空间碎片TLE数据
+--    用于碎片碰撞预警和规避机动
+-- ============================================================
+CREATE TABLE IF NOT EXISTS debris_catalog
+(
+    debris_id           UInt32    COMMENT '碎片编号',
+    timestamp           DateTime  COMMENT 'TLE入库时间',
+    norad_id            String    COMMENT 'NORAD编目号',
+    line1               String    COMMENT 'TLE第一行',
+    line2               String    COMMENT 'TLE第二行',
+    epoch_year          Float64   COMMENT '历元年份',
+    epoch_day           Float64   COMMENT '历元日',
+    mean_motion         Float64   COMMENT '平均运动 (rev/day)',
+    eccentricity_tle    Float64   COMMENT 'TLE偏心率',
+    inclination_tle     Float64   COMMENT 'TLE轨道倾角 (rad)',
+    raan_tle            Float64   COMMENT 'TLE升交点赤经 (rad)',
+    arg_perigee_tle     Float64   COMMENT 'TLE近地点幅角 (rad)',
+    mean_anomaly_tle    Float64   COMMENT 'TLE平近点角 (rad)',
+    bstar               Float64   COMMENT 'B*阻力系数',
+    radar_cross_section Float64   COMMENT '雷达截面 (m²)',
+    object_type         String    COMMENT '物体类型: rocket_body/debris/other'
+)
+ENGINE = MergeTree()
+ORDER BY (debris_id, timestamp)
+TTL timestamp + INTERVAL 30 DAY;
+
+ALTER TABLE debris_catalog ADD INDEX idx_debris_norad_id norad_id TYPE tokenbf_v1(512, 3, 0) GRANULARITY 1;
+ALTER TABLE debris_catalog ADD INDEX idx_debris_object_type object_type TYPE set(4) GRANULARITY 1;
+
+-- ============================================================
+-- 7. 寿命末期处置报告表 - 存储卫星再入预测和离轨规划
+--    用于卫星退役管理
+-- ============================================================
+CREATE TABLE IF NOT EXISTS eol_reports
+(
+    report_id               UUID      COMMENT '报告唯一标识',
+    satellite_id            UInt16    COMMENT '卫星编号',
+    timestamp               DateTime  COMMENT '报告生成时间',
+    propellant_remaining    Float64   COMMENT '剩余推进剂 (%)',
+    predicted_reentry_date  DateTime  COMMENT '预测再入日期',
+    predicted_landing_latitude Float64 COMMENT '预测落区纬度 (deg)',
+    predicted_landing_longitude Float64 COMMENT '预测落区经度 (deg)',
+    landing_uncertainty_km  Float64   COMMENT '落区不确定性半径 (km)',
+    deorbit_dv_required     Float64   COMMENT '离轨所需ΔV (m/s)',
+    deorbit_fuel_required   Float64   COMMENT '离轨所需燃料 (kg)',
+    deorbit_feasible        UInt8     COMMENT '离轨是否可行: 0=否, 1=是',
+    current_sma             Float64   COMMENT '当前半长轴 (km)',
+    orbit_decay_rate_km_day Float64   COMMENT '轨道衰减率 (km/day)',
+    days_to_reentry         Float64   COMMENT '距再入天数',
+    disposal_status         String    COMMENT '处置状态: nominal/monitoring/controlled_deorbit_required/uncontrolled_reentry_risk'
+)
+ENGINE = MergeTree()
+PARTITION BY toYYYYMM(timestamp)
+ORDER BY (satellite_id, timestamp)
+TTL timestamp + INTERVAL 365 DAY;
+
+ALTER TABLE eol_reports ADD INDEX idx_eol_satellite_id satellite_id TYPE set(80) GRANULARITY 1;
+ALTER TABLE eol_reports ADD INDEX idx_disposal_status disposal_status TYPE set(4) GRANULARITY 1;
+ALTER TABLE eol_reports ADD INDEX idx_days_to_reentry days_to_reentry TYPE minmax GRANULARITY 4;
+
+-- ============================================================
+-- 8. 星座重构计划表 - 存储卫星失效后的重构策略
+--    用于星座覆盖恢复
+-- ============================================================
+CREATE TABLE IF NOT EXISTS reconfig_plans
+(
+    plan_id                 UUID      COMMENT '计划唯一标识',
+    timestamp               DateTime  COMMENT '计划生成时间',
+    failed_satellite_ids    String    COMMENT '失效卫星ID列表(逗号分隔)',
+    total_phase_adjustments UInt32    COMMENT '总相位调整数',
+    coverage_before_pct     Float64   COMMENT '重构前覆盖率 (%)',
+    coverage_after_pct      Float64   COMMENT '重构后覆盖率 (%)',
+    total_dv_m_s            Float64   COMMENT '总ΔV (m/s)',
+    total_fuel_kg           Float64   COMMENT '总燃料消耗 (kg)',
+    execution_time_hours    Float64   COMMENT '执行时间 (h)',
+    status                  String    COMMENT '状态: computed/approved/executing/completed'
+)
+ENGINE = MergeTree()
+ORDER BY (timestamp)
+TTL timestamp + INTERVAL 365 DAY;
+
+ALTER TABLE reconfig_plans ADD INDEX idx_reconfig_status status TYPE set(4) GRANULARITY 1;
+
+-- ============================================================
+-- 9. 太阳风暴事件表 - 存储空间天气预报和影响评估
+--    用于太阳风暴响应和轨道不确定性管理
+-- ============================================================
+CREATE TABLE IF NOT EXISTS solar_storm_events
+(
+    event_id            UUID      COMMENT '事件唯一标识',
+    timestamp           DateTime  COMMENT '事件检测时间',
+    storm_class         String    COMMENT '风暴等级: A/C/M/X',
+    kp_index            Float64   COMMENT 'Kp指数',
+    f107_flux           Float64   COMMENT 'F10.7太阳射电流量 (SFU)',
+    proton_flux         Float64   COMMENT '质子通量 (pfu)',
+    electron_flux       Float64   COMMENT '电子通量 (e/(cm²·s·sr))',
+    arrival_time        DateTime  COMMENT '预计到达时间',
+    duration_hours      Float64   COMMENT '持续时间 (h)',
+    drag_multiplier     Float64   COMMENT '大气阻力倍增系数',
+    uncertainty_scale   Float64   COMMENT '不确定性缩放因子',
+    attitude_safe_mode  UInt8     COMMENT '是否进入姿态安全模式: 0=否, 1=是',
+    status              String    COMMENT '状态: active/expired'
+)
+ENGINE = MergeTree()
+PARTITION BY toYYYYMM(timestamp)
+ORDER BY (timestamp)
+TTL timestamp + INTERVAL 180 DAY;
+
+ALTER TABLE solar_storm_events ADD INDEX idx_storm_class storm_class TYPE set(4) GRANULARITY 1;
+ALTER TABLE solar_storm_events ADD INDEX idx_storm_status status TYPE set(2) GRANULARITY 1;
+ALTER TABLE solar_storm_events ADD INDEX idx_kp_index kp_index TYPE minmax GRANULARITY 4;

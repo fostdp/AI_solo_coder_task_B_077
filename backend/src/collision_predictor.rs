@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
 use crate::config::{AppConfig, Sgp4Config, NumericalPropagatorConfig as NumPropConfig, CollisionConfig};
 use crate::models::{TleData, TelemetryData};
 
@@ -44,6 +45,7 @@ pub struct DualPropagatorResult {
 }
 
 pub struct Sgp4Propagator {
+    config: Sgp4Config,
     mu_earth: f64,
     re_earth: f64,
     j2: f64,
@@ -57,6 +59,7 @@ pub struct Sgp4Propagator {
 impl Sgp4Propagator {
     pub fn new(cfg: &Sgp4Config) -> Self {
         Self {
+            config: cfg.clone(),
             mu_earth: cfg.mu_earth,
             re_earth: cfg.re_earth,
             j2: cfg.j2,
@@ -66,6 +69,10 @@ impl Sgp4Propagator {
             kepler_max_iter: cfg.kepler_max_iterations,
             kepler_tolerance: cfg.kepler_tolerance,
         }
+    }
+
+    pub fn get_config(&self) -> &Sgp4Config {
+        &self.config
     }
 
     pub fn propagate(&self, tle: &TleData, minutes_from_epoch: f64) -> Sgp4State {
@@ -277,6 +284,8 @@ impl Sgp4Propagator {
 }
 
 pub struct NumericalPropagator {
+    sgp4_config: Sgp4Config,
+    num_config: NumPropConfig,
     mu_earth: f64,
     re_earth: f64,
     j2: f64,
@@ -307,6 +316,8 @@ pub struct NumericalPropagator {
 impl NumericalPropagator {
     pub fn new(sgp4_cfg: &Sgp4Config, num_cfg: &NumPropConfig) -> Self {
         Self {
+            sgp4_config: sgp4_cfg.clone(),
+            num_config: num_cfg.clone(),
             mu_earth: sgp4_cfg.mu_earth,
             re_earth: sgp4_cfg.re_earth,
             j2: sgp4_cfg.j2,
@@ -333,6 +344,10 @@ impl NumericalPropagator {
             drag_area_mass: num_cfg.drag_area_mass,
             divergence_threshold_km: num_cfg.divergence_threshold_km,
         }
+    }
+
+    pub fn get_config(&self) -> (&Sgp4Config, &NumPropConfig) {
+        (&self.sgp4_config, &self.num_config)
     }
 
     pub fn propagate_from_state(&self, state: &Sgp4State, duration_seconds: f64) -> Sgp4State {
@@ -582,6 +597,9 @@ impl NumericalPropagator {
 }
 
 pub struct CollisionProbabilityCalculator {
+    sgp4_config: Sgp4Config,
+    collision_config: CollisionConfig,
+    num_config: NumPropConfig,
     coarse_scan_steps: u32,
     golden_section_iterations: u32,
     golden_section_tolerance: f64,
@@ -598,6 +616,9 @@ pub struct CollisionProbabilityCalculator {
 impl CollisionProbabilityCalculator {
     pub fn new(sgp4_cfg: &Sgp4Config, collision_cfg: &CollisionConfig, num_cfg: &NumPropConfig) -> Self {
         Self {
+            sgp4_config: sgp4_cfg.clone(),
+            collision_config: collision_cfg.clone(),
+            num_config: num_cfg.clone(),
             coarse_scan_steps: collision_cfg.coarse_scan_steps,
             golden_section_iterations: collision_cfg.golden_section_iterations,
             golden_section_tolerance: collision_cfg.golden_section_tolerance,
@@ -610,6 +631,10 @@ impl CollisionProbabilityCalculator {
             combined_radius: sgp4_cfg.combined_radius_km,
             divergence_threshold_km: num_cfg.divergence_threshold_km,
         }
+    }
+
+    pub fn get_config(&self) -> (&Sgp4Config, &CollisionConfig, &NumPropConfig) {
+        (&self.sgp4_config, &self.collision_config, &self.num_config)
     }
 
     pub fn compute_miss_distance(&self, state1: &Sgp4State, state2: &Sgp4State) -> f64 {
@@ -712,6 +737,10 @@ impl CollisionProbabilityCalculator {
     }
 
     pub fn compute_collision_probability(&self, tca: &TcaResult) -> f64 {
+        self.compute_collision_probability_internal(tca, 1.0)
+    }
+
+    fn compute_collision_probability_internal(&self, tca: &TcaResult, uncertainty_scale: f64) -> f64 {
         let miss = tca.miss_distance;
         if miss < 1e-10 {
             return 1.0;
@@ -746,9 +775,9 @@ impl CollisionProbabilityCalculator {
             e_r.0 * ep1.1 - e_r.1 * ep1.0,
         );
 
-        let sigma_at = self.sigma_along_track_m / 1000.0;
-        let sigma_ct = self.sigma_cross_track_m / 1000.0;
-        let sigma_rad = self.sigma_radial_m / 1000.0;
+        let sigma_at = self.sigma_along_track_m * uncertainty_scale / 1000.0;
+        let sigma_ct = self.sigma_cross_track_m * uncertainty_scale / 1000.0;
+        let sigma_rad = self.sigma_radial_m * uncertainty_scale / 1000.0;
 
         let sig_at_comb = sigma_at * std::f64::consts::SQRT_2;
         let sig_ct_comb = sigma_ct * std::f64::consts::SQRT_2;
@@ -767,6 +796,10 @@ impl CollisionProbabilityCalculator {
 
         (self.combined_radius * self.combined_radius) / (2.0 * sig_b1 * sig_b2)
             * (-0.5 * mahalanobis_sq).exp()
+    }
+
+    pub fn compute_collision_probability_with_storm(&self, tca: &TcaResult, uncertainty_scale: f64) -> f64 {
+        self.compute_collision_probability_internal(tca, uncertainty_scale)
     }
 
     pub fn analyze_pair(
@@ -958,10 +991,11 @@ pub struct CollisionPredictor {
     latest_telemetry: HashMap<u16, TelemetryData>,
     tle_cache: HashMap<u16, TleData>,
     active_analyses: Vec<CollisionAnalysis>,
+    storm_uncertainty_scale: Arc<RwLock<f64>>,
 }
 
 impl CollisionPredictor {
-    pub fn new(app_config: &AppConfig) -> Self {
+    pub fn new(app_config: &AppConfig, storm_uncertainty_scale: Arc<RwLock<f64>>) -> Self {
         Self {
             propagator: Sgp4Propagator::new(&app_config.sgp4),
             numerical_propagator: NumericalPropagator::new(&app_config.sgp4, &app_config.numerical_propagator),
@@ -970,6 +1004,7 @@ impl CollisionPredictor {
             latest_telemetry: HashMap::new(),
             tle_cache: HashMap::new(),
             active_analyses: Vec::new(),
+            storm_uncertainty_scale,
         }
     }
 
@@ -1018,6 +1053,8 @@ impl CollisionPredictor {
                         continue;
                     }
 
+                    let current_uncertainty = *self.storm_uncertainty_scale.read().await;
+
                     let ids: Vec<u16> = self.tle_cache.keys().copied().collect();
                     let mut new_analyses = Vec::new();
 
@@ -1026,13 +1063,28 @@ impl CollisionPredictor {
                             let tle1 = &self.tle_cache[&ids[i]];
                             let tle2 = &self.tle_cache[&ids[j]];
 
-                            let analysis = self.calculator.analyze_pair_dual(
+                            let mut analysis = self.calculator.analyze_pair_dual(
                                 &self.propagator,
                                 &self.numerical_propagator,
                                 tle1,
                                 tle2,
                                 self.config.horizon_hours,
                             );
+
+                            if current_uncertainty > 1.0 {
+                                let storm_prob = self.calculator.compute_collision_probability_with_storm(
+                                    &analysis.tca_result,
+                                    current_uncertainty,
+                                );
+                                analysis.collision_probability = storm_prob;
+                                analysis.alert_level = if storm_prob > self.calculator.alert_level2_probability {
+                                    2
+                                } else if storm_prob > self.calculator.alert_level1_probability {
+                                    1
+                                } else {
+                                    0
+                                };
+                            }
 
                             new_analyses.push(analysis.clone());
 

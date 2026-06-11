@@ -12,5 +12,5 @@ WORKDIR /app
 COPY --from=builder /app/target/release/satellite-constellation-system ./
 COPY config.toml ./
 COPY frontend/ ./frontend/
-EXPOSE 8080 9090 9091
+EXPOSE 8080 9090 9091 9092 9093
 CMD ["./satellite-constellation-system"]
